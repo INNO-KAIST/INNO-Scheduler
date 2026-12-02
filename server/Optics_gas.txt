@@ -809,32 +809,104 @@ function postToSlack_(text) {
 }
 
 /* ---------------- Remark Log 캔버스 (2026-12-02) ----------------
- * 하드웨어 변경·특이사항 변경의 '전체 내용'은 캔버스 맨 위에 최신순으로 쌓고, 채널에는 짧은 알림만 보낸다.
- * 캔버스 쓰기가 실패하면(토큰 없음·권한 부족 등) 예전처럼 채널에 전체 내용을 올려 기록이 사라지지 않게 한다. */
+ * 하드웨어 변경·특이사항의 '전체 내용'은 #schedule-optics 의 «Remark Log» 캔버스에, 채널에는 짧은 알림만.
+ * 봇이 캔버스 내용을 '장부'(스크립트 속성, gzip 조각 저장)로 들고 있다가 바뀔 때마다 캔버스 전체를
+ * 최신순으로 다시 쓴다(canvases.edit replace). 그래서
+ *   - 가장 최근 기록이 항상 맨 위
+ *   - 사용자가 «삭제»한 특이사항은 캔버스에서도 그 기록만 빠진다(‘삭제됨’ 기록은 남기지 않음)
+ *   - 10개 보관 기준에 밀려 앱에서 사라진 옛 특이사항은 캔버스에 그대로 남는다
+ * ⚠ 캔버스는 봇이 통째로 다시 쓰므로 사람이 캔버스에 직접 쓴 내용은 다음 갱신 때 사라진다.
+ * 캔버스 쓰기가 실패하면 장부에 '다시 그리기 필요' 표시를 남기고 다음 분에 재시도하며,
+ * 새 기록은 그동안 채널에 전체 내용으로 올려 알림이 빠지지 않게 한다. */
 function slackBotToken_() { return (PropertiesService.getScriptProperties().getProperty('SLACK_BOT_TOKEN') || '').trim(); }
 function slackTeamId_() { const m = String(GAS_CONFIG.slackWebhookUrl || '').match(/\/services\/(T[A-Z0-9]+)\//); return m ? m[1] : ''; }
 function canvasLink_() {
   const t = slackTeamId_();
   return (t && GAS_CONFIG.remarkCanvasId) ? 'https://app.slack.com/docs/' + t + '/' + GAS_CONFIG.remarkCanvasId : '';
 }
-function canvasPrepend_(markdown) {
+function canvasEdit_(change) {
   const token = slackBotToken_();
   if (!GAS_CONFIG.remarkCanvasId) throw new Error('remarkCanvasId 미설정');
   if (!token) throw new Error('스크립트 속성 SLACK_BOT_TOKEN 없음');
   const r = http_('https://slack.com/api/canvases.edit', {
     method: 'post', contentType: 'application/json; charset=utf-8', headers: { Authorization: 'Bearer ' + token },
-    payload: JSON.stringify({ canvas_id: GAS_CONFIG.remarkCanvasId,
-      changes: [{ operation: 'insert_at_start', document_content: { type: 'markdown', markdown: markdown } }] }),
+    payload: JSON.stringify({ canvas_id: GAS_CONFIG.remarkCanvasId, changes: [change] }),
   });
   if (!r.j || !r.j.ok) throw new Error('canvases.edit 실패: ' + ((r.j && r.j.error) || r.code));
   return true;
 }
-/* 캔버스(전체) + 채널(짧게). 캔버스 실패 시 채널에 전체. 채널 전송까지 실패하면 예외 → 호출 쪽은 기준점을 안 옮겨 다음 분에 재시도 */
-function deliverLog_(canvasMd, shortText, fullText) {
-  let canvasOk = false;
-  try { canvasOk = canvasPrepend_(canvasMd); } catch (e) { Logger.log('Remark Log 캔버스: ' + e.message); }
-  if (canvasOk) {
-    try { postToSlack_(shortText); } catch (e) { Logger.log('채널 짧은 알림 실패(캔버스엔 기록됨): ' + e.message); }
+
+/* ── 장부: [{id, at, md}] (id 예: 'h:<tsMs>' 하드웨어, 'r:<tsMs>|<memberId>' 특이사항) ── */
+const RLOG_PREFIX_ = 'wos_rlog_';            // wos_rlog_n = 조각 수, wos_rlog_0.. = 조각
+const RLOG_CHUNK_ = 8000;                     // 스크립트 속성 값 하나 9KB 한도 아래
+const RLOG_MAX_CHARS_ = 380000;               // 스크립트 속성 전체 500KB 한도 아래 — 넘으면 가장 오래된 기록부터 장부에서 뺀다
+function rlogLoad_() {
+  const props = PropertiesService.getScriptProperties();
+  const n = parseInt(props.getProperty(RLOG_PREFIX_ + 'n') || '0', 10);
+  if (!n) return [];
+  let b64 = '';
+  for (let i = 0; i < n; i++) b64 += props.getProperty(RLOG_PREFIX_ + i) || '';
+  const json = Utilities.ungzip(Utilities.newBlob(Utilities.base64Decode(b64), 'application/x-gzip')).getDataAsString('UTF-8');
+  return JSON.parse(json) || [];
+}
+function rlogSave_(entries) {
+  const props = PropertiesService.getScriptProperties();
+  entries.sort(function (x, y) { return y.at - x.at; });     // 최신이 앞
+  let b64 = '';
+  for (;;) {
+    const gz = Utilities.gzip(Utilities.newBlob(JSON.stringify(entries), 'application/json'));
+    b64 = Utilities.base64Encode(gz.getBytes());
+    if (b64.length <= RLOG_MAX_CHARS_ || entries.length <= 1) break;
+    const dropped = entries.pop();
+    Logger.log('Remark Log 장부 한도 — 가장 오래된 기록 제외: ' + dropped.id);
+  }
+  const old = parseInt(props.getProperty(RLOG_PREFIX_ + 'n') || '0', 10);
+  const kv = {};
+  const n = Math.ceil(b64.length / RLOG_CHUNK_);
+  for (let i = 0; i < n; i++) kv[RLOG_PREFIX_ + i] = b64.slice(i * RLOG_CHUNK_, (i + 1) * RLOG_CHUNK_);
+  kv[RLOG_PREFIX_ + 'n'] = String(n);
+  props.setProperties(kv);
+  for (let i = n; i < old; i++) props.deleteProperty(RLOG_PREFIX_ + i);
+}
+function rlogMarkdown_(entries) {
+  if (!entries.length) return '_No entries yet — hardware changes and remarks from the Optics Scheduler will appear here, newest first._';
+  return entries.slice().sort(function (x, y) { return y.at - x.at; })
+    .map(function (e) { return e.md; }).join('\n\n---\n\n');
+}
+/* 장부 → 캔버스 전체 다시 쓰기. 성공 여부를 돌려주고 실패하면 다시 그리기 표시를 남긴다 */
+function rlogRender_(entries) {
+  const props = PropertiesService.getScriptProperties();
+  try {
+    canvasEdit_({ operation: 'replace', document_content: { type: 'markdown', markdown: rlogMarkdown_(entries) } });
+    props.deleteProperty('wos_rlog_dirty');
+    return true;
+  } catch (e) {
+    props.setProperty('wos_rlog_dirty', '1');
+    Logger.log('Remark Log 캔버스: ' + e.message);
+    return false;
+  }
+}
+/* 장부 변경(추가 adds:[{id,at,md}], 제거 removeIds:[id]) → 저장 → 캔버스 다시 쓰기 */
+function rlogApply_(adds, removeIds) {
+  let entries = rlogLoad_();
+  const rm = {}; (removeIds || []).forEach(function (id) { rm[id] = true; });
+  const addIds = {}; (adds || []).forEach(function (e) { addIds[e.id] = true; });
+  entries = entries.filter(function (e) { return !rm[e.id] && !addIds[e.id]; }).concat(adds || []);
+  rlogSave_(entries);
+  return rlogRender_(entries);
+}
+/* 지난번 캔버스 쓰기가 실패했으면 다시 시도(매분) */
+function rlogRetry_() {
+  if (PropertiesService.getScriptProperties().getProperty('wos_rlog_dirty') !== '1') return;
+  if (rlogRender_(rlogLoad_())) Logger.log('Remark Log 캔버스 다시 쓰기 성공');
+}
+/* 캔버스 반영 + 채널 짧은 알림(shortText 가 비면 채널엔 안 보냄). 캔버스 실패 시 채널에 fullText(있으면).
+ * 채널 전송까지 실패하면 예외 */
+function deliverLog_(adds, removeIds, shortText, fullText) {
+  const canvasOk = rlogApply_(adds, removeIds);
+  if (!shortText && !(fullText && !canvasOk)) return;
+  if (canvasOk || !fullText) {
+    try { postToSlack_(shortText); } catch (e) { if (!canvasOk) throw e; Logger.log('채널 짧은 알림 실패(캔버스엔 반영됨): ' + e.message); }
     return;
   }
   postToSlack_(fullText);
@@ -996,6 +1068,7 @@ function minuteJob() {
   try { calendarSync_(false); } catch (e) { calOk = false; Logger.log('캘린더: ' + e.message); }
   try { hardwareNotify_(); } catch (e) { Logger.log('하드웨어 알림: ' + e.message); }
   try { remarkNotify_(); } catch (e) { Logger.log('특이사항 알림: ' + e.message); }
+  try { rlogRetry_(); } catch (e) { Logger.log('Remark Log 재시도: ' + e.message); }
   // 캘린더 동기화가 성공한 분에만 하트비트를 남긴다 — 봇이 돌기만 하고 동기화는
   // 계속 실패하는 상태를 '정상'으로 보이게 하면 안 된다.
   if (calOk) heartbeat_();
@@ -1114,15 +1187,17 @@ function hardwareNotify_() {
   });
   if (GAS_CONFIG.appUrl) { lines.push(''); lines.push('👉 Check the status board: ' + GAS_CONFIG.appUrl); }
   // 캔버스(전체, 최신이 위) + 채널(짧게)
-  const md = fresh.slice().reverse().map(function (l) {
-    return '### 🛠 Hardware · ' + (HW_SECTION_EN_[l.section] || l.section) + ' — ' + (names[l.memberId] || '?') + ' · ' + optFmtDateDowEn_(l.tsMs || Date.now())
-      + '\n' + hwSummaryEn_(l.summary);
-  }).join('\n\n') + '\n\n---\n';
+  const adds = fresh.map(function (l) {
+    const at = l.tsMs || Date.now();
+    return { id: 'h:' + at, at: at,
+      md: '### 🛠 Hardware · ' + (HW_SECTION_EN_[l.section] || l.section) + ' — ' + (names[l.memberId] || '?') + ' · ' + optFmtDateDowEn_(at)
+        + '\n' + hwSummaryEn_(l.summary) };
+  });
   const short = fresh.map(function (l) {
     const n = String(l.summary || '').split('\n').filter(function (x) { return x.trim(); }).length;
     return '🛠 *Hardware changed* — [' + (HW_SECTION_EN_[l.section] || l.section) + '] ' + (names[l.memberId] || '?') + ' · ' + n + (n === 1 ? ' change' : ' changes');
   }).join('\n') + logLinkText_();
-  deliverLog_(md, short, lines.join('\n'));
+  deliverLog_(adds, [], short, lines.join('\n'));
   props.setProperty('wos_hw_last', String(fresh[fresh.length - 1].tsMs || Date.now()));
   Logger.log('하드웨어 변경 ' + fresh.length + '건 공지');
 }
@@ -1159,37 +1234,22 @@ function remarkNotify_() {
   }
   const memberDocs = fsList_(token, 'members');
   const names = {}; memberDocs.forEach(function (m) { names[m.id] = m.name; });
-  const deletes = doc.deletes || [];
-  const deleterOf = function (e) {
-    const d = deletes.filter(function (x) { return x && x.entryTs === e.tsMs && x.entryBy === e.memberId; })[0];
-    return d ? { by: names[d.by] || '?', at: d.at } : null;
-  };
-  // 시간순(오래된 → 최신) 이벤트 목록
-  const events = [];
-  added.forEach(function (e) { events.push({ kind: 'add', at: e.tsMs, e: e }); });
-  removed.forEach(function (e) { const d = deleterOf(e); events.push({ kind: 'del', at: (d && d.at) || Date.now(), e: e, by: d ? d.by : null }); });
-  events.sort(function (x, y) { return x.at - y.at; });
-
-  const head = function (ev) {
-    return ev.kind === 'add'
-      ? '📝 Remark added — ' + (names[ev.e.memberId] || '?') + ' · ' + optFmtDateDowEn_(ev.e.tsMs)
-      : '🗑 Remark deleted — by ' + (ev.by || 'unknown') + ' · ' + optFmtDateDowEn_(ev.at) + ' (written by ' + (names[ev.e.memberId] || '?') + ', ' + optFmtDateDowEn_(ev.e.tsMs) + ')';
-  };
-  const md = events.slice().reverse().map(function (ev) {
-    return '### ' + head(ev) + '\n' + canvasQuote_(ev.e.text);
-  }).join('\n\n') + '\n\n---\n';
-  const full = ['📝 *Optics remarks changed*'].concat(events.map(function (ev) {
-    return '\n*' + head(ev) + '*\n' + canvasQuote_(ev.e.text);
-  }));
-  if (GAS_CONFIG.appUrl) { full.push(''); full.push('👉 ' + GAS_CONFIG.appUrl); }
-  const short = events.map(function (ev) {
-    return ev.kind === 'add'
-      ? '📝 *New remark* — ' + (names[ev.e.memberId] || '?') + ': “' + oneLine_(ev.e.text, 80) + '”'
-      : '🗑 *Remark deleted* — by ' + (ev.by || 'unknown') + ': “' + oneLine_(ev.e.text, 60) + '”';
-  }).join('\n') + logLinkText_();
-  deliverLog_(md, short, full.join('\n'));
+  const rid = function (e) { return 'r:' + e.tsMs + '|' + e.memberId; };
+  const remarkMd = function (e) { return '### 📝 Remark — ' + (names[e.memberId] || '?') + ' · ' + optFmtDateDowEn_(e.tsMs) + '\n' + canvasQuote_(e.text); };
+  // 캔버스: 새 기록은 추가, 사용자가 지운 기록은 캔버스에서도 제거('삭제됨' 기록은 남기지 않음)
+  const adds = added.map(function (e) { return { id: rid(e), at: e.tsMs, md: remarkMd(e) }; });
+  const removeIds = removed.map(rid);
+  // 채널: 새 기록만 한 줄 알림(삭제는 채널 알림 없이 캔버스에서만 조용히 제거 — 사용자 결정 12-02).
+  // 캔버스 실패 시 새 기록은 채널에 전체 내용으로
+  const short = added.length ? added.slice().sort(function (x, y) { return x.tsMs - y.tsMs; }).map(function (e) {
+    return '📝 *New remark* — ' + (names[e.memberId] || '?') + ': “' + oneLine_(e.text, 80) + '”';
+  }).join('\n') + logLinkText_() : '';
+  const full = added.length ? ['📝 *Optics remarks changed*'].concat(added.slice().sort(function (x, y) { return x.tsMs - y.tsMs; }).map(function (e) {
+    return '\n*📝 Remark — ' + (names[e.memberId] || '?') + ' · ' + optFmtDateDowEn_(e.tsMs) + '*\n' + canvasQuote_(e.text);
+  })).concat(GAS_CONFIG.appUrl ? ['', '👉 ' + GAS_CONFIG.appUrl] : []).join('\n') : '';
+  deliverLog_(adds, removeIds, short, full);
   props.setProperty('wos_rm_state', JSON.stringify(snapshot));
-  Logger.log('특이사항 변경 ' + events.length + '건 공지');
+  Logger.log('특이사항 변경: 새 기록 ' + added.length + '건, 삭제 ' + removed.length + '건');
 }
 
 /* ---------------- 스케줄 관리 (합성 봇과 동일한 2단계 정각 실행) ---------------- */
@@ -1225,9 +1285,9 @@ function testCalendar() {
   Logger.log('캘린더 "' + cal.getName() + '" 테스트 일정 생성 완료');
 }
 function forceCalendarResync() { calendarSync_(true); }
-/* Remark Log 캔버스 연결 확인: 캔버스 맨 위에 시험 줄을 하나 쓴다(확인 후 캔버스에서 지우면 됨) */
+/* Remark Log 캔버스 연결 확인: 지금 장부 내용(처음엔 안내 한 줄)으로 캔버스를 다시 쓴다 */
 function testCanvas() {
-  canvasPrepend_('### 🔧 [Test] Remark Log connection check — ' + optFmtDateDowEn_(Date.now()) + '\nIf you can see this, the bot can write to this canvas. You may delete this line.\n\n---\n');
+  if (!rlogRender_(rlogLoad_())) throw new Error('캔버스 쓰기 실패 — 실행 로그의 오류를 «Remark Log 캔버스 설정 가이드» 4절에서 확인하세요');
   Logger.log('캔버스 쓰기 성공 — Slack 의 Remark Log 탭에서 확인하세요: ' + canvasLink_());
 }
 /* 투표 기간 여부와 무관하게 리마인드 메시지를 즉시 미리보기 발송 */
